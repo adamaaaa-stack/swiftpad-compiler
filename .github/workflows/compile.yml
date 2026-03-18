@@ -1,0 +1,127 @@
+name: Compile Swift
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Unique build identifier'
+        required: true
+        type: string
+      swift_code:
+        description: 'Base64-encoded zip of Swift source files'
+        required: true
+        type: string
+      build_type:
+        description: 'Type of build: check, run, or ios'
+        required: false
+        default: 'check'
+        type: string
+
+jobs:
+  compile:
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup build directory
+        run: |
+          mkdir -p /tmp/swiftpad-build
+          echo "Build ID: ${{ github.event.inputs.build_id }}"
+          echo "Build Type: ${{ github.event.inputs.build_type }}"
+
+      - name: Decode and extract source files
+        run: |
+          echo "${{ github.event.inputs.swift_code }}" | base64 -d > /tmp/swiftpad-build/source.zip
+          cd /tmp/swiftpad-build
+          unzip -o source.zip -d source/
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Generate Package.swift if missing
+        run: |
+          cd /tmp/swiftpad-build/source
+          if [ ! -f Package.swift ]; then
+            echo 'Generating Package.swift...'
+            cat > Package.swift << 'PKGEOF'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "SwiftPadProject",
+              targets: [
+                  .executableTarget(
+                      name: "SwiftPadProject",
+                      path: "."
+                  )
+              ]
+          )
+          PKGEOF
+          fi
+
+      - name: Build
+        id: build
+        if: github.event.inputs.build_type == 'check' || github.event.inputs.build_type == 'run'
+        run: |
+          cd /tmp/swiftpad-build/source
+          swift build 2>&1 | tee /tmp/swiftpad-build/build.log
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Run
+        id: run
+        if: github.event.inputs.build_type == 'run'
+        run: |
+          cd /tmp/swiftpad-build/source
+          BINARY=$(find .build/debug -maxdepth 1 -type f -perm +111 | head -1)
+          if [ -n "$BINARY" ]; then
+            timeout 30 $BINARY 2>&1 | tee /tmp/swiftpad-build/run.log || true
+          else
+            echo "No executable found" | tee /tmp/swiftpad-build/run.log
+          fi
+        continue-on-error: true
+
+      - name: Build for iOS Simulator
+        id: ios_build
+        if: github.event.inputs.build_type == 'ios'
+        run: |
+          cd /tmp/swiftpad-build/source
+          XCPROJ=$(find . -name "*.xcodeproj" -maxdepth 1 | head -1)
+          if [ -n "$XCPROJ" ]; then
+            xcodebuild \
+              -project "$XCPROJ" \
+              -scheme "$(basename "$XCPROJ" .xcodeproj)" \
+              -sdk iphonesimulator \
+              -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M4)' \
+              -configuration Debug \
+              build 2>&1 | tee /tmp/swiftpad-build/build.log
+          else
+            swift build 2>&1 | tee /tmp/swiftpad-build/build.log
+          fi
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Create build result
+        run: |
+          cd /tmp/swiftpad-build
+          if [ -f build.log ]; then
+            if grep -q "Build complete!" build.log || grep -q "BUILD SUCCEEDED" build.log; then
+              echo '{"success": true}' > result.json
+            else
+              echo '{"success": false}' > result.json
+            fi
+          else
+            echo '{"success": false, "error": "No build log generated"}' > result.json
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-result-${{ github.event.inputs.build_id }}
+          path: |
+            /tmp/swiftpad-build/build.log
+            /tmp/swiftpad-build/result.json
+            /tmp/swiftpad-build/run.log
+          retention-days: 1
